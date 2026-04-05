@@ -1,326 +1,383 @@
+# portscanergui.py
+# Network Port Scanner GUI — AICTE Internship Project
+# Language: Python 3.7+ | License: MIT
+# Scan only hosts you own or have explicit written permission to scan.
+
 import socket
 import threading
 import time
 import queue
 import sys
 import tkinter as tk
-from tkinter import ttk, messagebox, filedialog
+from tkinter import ttk, filedialog, messagebox
 
-# ---------------------------
-# Service Map (extend freely)
-# ---------------------------
+# ─── Service map ────────────────────────────────────────────────────────────────
 COMMON_PORTS = {
-    21: 'FTP', 22: 'SSH', 23: 'Telnet', 25: 'SMTP', 53: 'DNS',
-    80: 'HTTP', 110: 'POP3', 143: 'IMAP', 443: 'HTTPS',
-    3306: 'MySQL', 3389: 'RDP', 5900: 'VNC', 8080: 'HTTP-Alt'
+    21:   'FTP',
+    22:   'SSH',
+    23:   'Telnet',
+    25:   'SMTP',
+    53:   'DNS',
+    80:   'HTTP',
+    110:  'POP3',
+    143:  'IMAP',
+    443:  'HTTPS',
+    3306: 'MySQL',
+    3389: 'RDP',
+    5900: 'VNC',
+    8080: 'HTTP-Alt',
 }
 
-# ---------------------------
-# Scanner Worker
-# ---------------------------
+# ─── Backend: PortScanner ────────────────────────────────────────────────────────
 class PortScanner:
-    def __init__(self, target, start_port, end_port, timeout=0.5, max_workers=500):
-        self.target = target
-        self.start_port = start_port
-        self.end_port = end_port
-        self.timeout = timeout          # internal default
-        self.max_workers = max_workers  # internal default
-        self._stop_event = threading.Event()
+    """
+    Resolves the target hostname to an IP address, then spawns up to
+    MAX_THREADS concurrent daemon threads to probe each TCP port in the range.
+    Results are pushed into result_queue as 3-tuples:
+        ('open',  port, service_name)
+        ('done',  None, None)         – scan finished normally
+        ('error', None, message)      – resolution / fatal error
+    The stop_event can be set at any time to abort the scan gracefully.
+    """
+    MAX_THREADS = 500
+    TIMEOUT     = 0.5          # seconds per connect attempt
 
-        self.total_ports = max(0, end_port - start_port + 1)
-        self.scanned_count = 0
-        self.open_ports = []            # list[(port, service)]
-        self._lock = threading.Lock()
-        self.result_queue = queue.Queue()
+    def __init__(self, target: str, start_port: int, end_port: int,
+                 result_queue: queue.Queue, stop_event: threading.Event):
+        self.target       = target
+        self.start_port   = start_port
+        self.end_port     = end_port
+        self.result_queue = result_queue
+        self.stop_event   = stop_event
+        self.resolved_ip  = None
 
-    def stop(self):
-        self._stop_event.set()
-
-    def _scan_port(self, port):
-        if self._stop_event.is_set():
-            return
+    # ── public ──────────────────────────────────────────────────────────────────
+    def resolve(self) -> bool:
+        """Resolve hostname → IP. Returns False and enqueues an error on failure."""
         try:
-            s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            s.settimeout(self.timeout)
-            result = s.connect_ex((self.target, port))
-            if result == 0:
-                service = COMMON_PORTS.get(port, 'Unknown')
-                with self._lock:
-                    self.open_ports.append((port, service))
-                self.result_queue.put(('open', port, service))
-            s.close()
-        except Exception as e:
-            self.result_queue.put(('error', port, str(e)))
-        finally:
-            with self._lock:
-                self.scanned_count += 1
-            self.result_queue.put(('progress', self.scanned_count, self.total_ports))
-
-    def resolve_target(self):
-        return socket.gethostbyname(self.target)
+            self.resolved_ip = socket.gethostbyname(self.target)
+            return True
+        except socket.gaierror as exc:
+            self.result_queue.put(('error', None, f'DNS resolution failed: {exc}'))
+            return False
 
     def run(self):
-        sem = threading.Semaphore(self.max_workers)
+        """Blocking call – meant to run in its own thread."""
+        if not self.resolve():
+            return
+
+        sem = threading.Semaphore(self.MAX_THREADS)
         threads = []
 
         for port in range(self.start_port, self.end_port + 1):
-            if self._stop_event.is_set():
+            if self.stop_event.is_set():
                 break
             sem.acquire()
-            t = threading.Thread(target=self._worker_wrapper, args=(sem, port), daemon=True)
-            threads.append(t)
+            t = threading.Thread(
+                target=self._worker,
+                args=(sem, port),
+                daemon=True,
+            )
             t.start()
+            threads.append(t)
 
         for t in threads:
             t.join()
 
         self.result_queue.put(('done', None, None))
 
-    def _worker_wrapper(self, sem, port):
+    # ── private ─────────────────────────────────────────────────────────────────
+    def _worker(self, sem: threading.Semaphore, port: int):
         try:
-            self._scan_port(port)
+            if self.stop_event.is_set():
+                return
+            s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            s.settimeout(self.TIMEOUT)
+            result = s.connect_ex((self.resolved_ip, port))
+            s.close()
+            if result == 0:
+                service = COMMON_PORTS.get(port, 'Unknown')
+                self.result_queue.put(('open', port, service))
         finally:
             sem.release()
 
-# ---------------------------
-# Tkinter GUI (minimal inputs)
-# ---------------------------
+
+# ─── Frontend: ScannerGUI ────────────────────────────────────────────────────────
 class ScannerGUI(tk.Tk):
+    POLL_MS   = 40     # queue-drain interval (ms)
+    TIMER_MS  = 200    # elapsed-time update interval (ms)
+
     def __init__(self):
         super().__init__()
-        self.title("Network Port Scanner - Minimal GUI")
-        self.geometry("720x520")
-        self.minsize(680, 480)
+        self.title('Network Port Scanner')
+        self.resizable(True, True)
+        self.minsize(700, 500)
 
-        self.scanner_thread = None
-        self.scanner = None
-        self.start_time = None
-        self.poll_after_ms = 40
+        # ── state ────────────────────────────────────────────────────────────────
+        self._result_queue: queue.Queue        = queue.Queue()
+        self._stop_event:   threading.Event    = threading.Event()
+        self._scan_thread:  threading.Thread | None = None
+        self._start_time:   float | None       = None
+        self._timer_job:    str   | None       = None
+        self._total_ports   = 0
+        self._scanned_ports = 0
+        self._open_ports:   list[str]          = []
 
         self._build_ui()
 
+    # ════════════════════════════════════════════════════════════════════════════
+    # UI construction
+    # ════════════════════════════════════════════════════════════════════════════
     def _build_ui(self):
-        # --- Top Frame: Inputs (Only 3 fields) ---
-        frm_top = ttk.LabelFrame(self, text="Scan Settings")
-        frm_top.pack(fill="x", padx=10, pady=10)
+        self.columnconfigure(0, weight=1)
+        self.rowconfigure(1, weight=1)
 
-        ttk.Label(frm_top, text="Target (IP / Hostname):").grid(row=0, column=0, padx=8, pady=8, sticky="e")
-        self.ent_target = ttk.Entry(frm_top, width=36)
-        self.ent_target.grid(row=0, column=1, padx=8, pady=8, sticky="w")
+        # ── settings frame ───────────────────────────────────────────────────────
+        cfg = ttk.LabelFrame(self, text=' Scan Settings ', padding=8)
+        cfg.grid(row=0, column=0, padx=10, pady=(10, 4), sticky='ew')
+        cfg.columnconfigure((1, 3, 5), weight=1)
 
-        ttk.Label(frm_top, text="Start Port:").grid(row=0, column=2, padx=8, pady=8, sticky="e")
-        self.ent_start = ttk.Entry(frm_top, width=10)
-        self.ent_start.insert(0, "1")
-        self.ent_start.grid(row=0, column=3, padx=8, pady=8, sticky="w")
+        ttk.Label(cfg, text='Target:').grid(row=0, column=0, padx=(0, 4), sticky='w')
+        self._target_var = tk.StringVar(value='scanme.nmap.org')
+        self._target_entry = ttk.Entry(cfg, textvariable=self._target_var, width=28)
+        self._target_entry.grid(row=0, column=1, padx=(0, 16), sticky='ew')
 
-        ttk.Label(frm_top, text="End Port:").grid(row=0, column=4, padx=8, pady=8, sticky="e")
-        self.ent_end = ttk.Entry(frm_top, width=10)
-        self.ent_end.insert(0, "1024")
-        self.ent_end.grid(row=0, column=5, padx=8, pady=8, sticky="w")
+        ttk.Label(cfg, text='Start port:').grid(row=0, column=2, padx=(0, 4), sticky='w')
+        self._start_var = tk.StringVar(value='1')
+        ttk.Entry(cfg, textvariable=self._start_var, width=8).grid(row=0, column=3, padx=(0, 16), sticky='ew')
 
-        self.btn_start = ttk.Button(frm_top, text="Start Scan", command=self.start_scan)
-        self.btn_start.grid(row=1, column=4, padx=8, pady=8, sticky="e")
+        ttk.Label(cfg, text='End port:').grid(row=0, column=4, padx=(0, 4), sticky='w')
+        self._end_var = tk.StringVar(value='1024')
+        ttk.Entry(cfg, textvariable=self._end_var, width=8).grid(row=0, column=5, padx=(0, 16), sticky='ew')
 
-        self.btn_stop = ttk.Button(frm_top, text="Stop", command=self.stop_scan, state="disabled")
-        self.btn_stop.grid(row=1, column=5, padx=8, pady=8, sticky="w")
+        self._start_btn = ttk.Button(cfg, text='Start Scan', command=self._start_scan)
+        self._start_btn.grid(row=0, column=6, padx=(0, 4))
 
-        for i in range(6):
-            frm_top.grid_columnconfigure(i, weight=1)
+        self._stop_btn = ttk.Button(cfg, text='Stop', command=self._stop_scan, state='disabled')
+        self._stop_btn.grid(row=0, column=7)
 
-        # --- Progress / Status ---
-        frm_status = ttk.LabelFrame(self, text="Status")
-        frm_status.pack(fill="x", padx=10, pady=(0,10))
+        # ── status bar ───────────────────────────────────────────────────────────
+        bar = ttk.Frame(self, padding=(10, 2))
+        bar.grid(row=1, column=0, sticky='ew')
+        bar.columnconfigure(0, weight=1)
 
-        self.var_status = tk.StringVar(value="Idle")
-        self.lbl_status = ttk.Label(frm_status, textvariable=self.var_status)
-        self.lbl_status.pack(side="left", padx=10, pady=8)
+        self._status_var = tk.StringVar(value='Idle')
+        ttk.Label(bar, textvariable=self._status_var).grid(row=0, column=0, sticky='w')
 
-        self.var_elapsed = tk.StringVar(value="Elapsed: 0.00s")
-        self.lbl_elapsed = ttk.Label(frm_status, textvariable=self.var_elapsed)
-        self.lbl_elapsed.pack(side="right", padx=10, pady=8)
+        self._elapsed_var = tk.StringVar(value='00:00')
+        ttk.Label(bar, textvariable=self._elapsed_var).grid(row=0, column=1, sticky='e')
 
-        self.progress = ttk.Progressbar(frm_status, orient="horizontal", mode="determinate")
-        self.progress.pack(fill="x", padx=10, pady=(0,10))
+        self._progress = ttk.Progressbar(bar, mode='determinate', length=200)
+        self._progress.grid(row=1, column=0, columnspan=2, sticky='ew', pady=(2, 0))
 
-        # --- Results ---
-        frm_results = ttk.LabelFrame(self, text="Open Ports")
-        frm_results.pack(fill="both", expand=True, padx=10, pady=(0,10))
+        # ── results pane ─────────────────────────────────────────────────────────
+        pane = ttk.Frame(self, padding=(10, 0))
+        pane.grid(row=2, column=0, sticky='nsew', padx=0, pady=0)
+        self.rowconfigure(2, weight=1)
+        pane.columnconfigure(0, weight=1)
+        pane.rowconfigure(0, weight=1)
 
-        self.txt_results = tk.Text(frm_results, height=16, wrap="none")
-        self.txt_results.pack(fill="both", expand=True, side="left", padx=(10,0), pady=10)
+        self._text = tk.Text(pane, wrap='none', font=('Courier', 10),
+                             state='disabled', relief='flat', bd=1)
+        self._text.grid(row=0, column=0, sticky='nsew')
 
-        yscroll = ttk.Scrollbar(frm_results, orient="vertical", command=self.txt_results.yview)
-        yscroll.pack(side="right", fill="y", pady=10)
-        self.txt_results.configure(yscrollcommand=yscroll.set)
+        vsb = ttk.Scrollbar(pane, orient='vertical',   command=self._text.yview)
+        hsb = ttk.Scrollbar(pane, orient='horizontal', command=self._text.xview)
+        self._text['yscrollcommand'] = vsb.set
+        self._text['xscrollcommand'] = hsb.set
+        vsb.grid(row=0, column=1, sticky='ns')
+        hsb.grid(row=1, column=0, sticky='ew')
 
-        xscroll = ttk.Scrollbar(self, orient="horizontal", command=self.txt_results.xview)
-        xscroll.pack(fill="x", padx=10, pady=(0,10))
-        self.txt_results.configure(xscrollcommand=xscroll.set)
+        # colour tags
+        self._text.tag_configure('header', foreground='#1a6fb5', font=('Courier', 10, 'bold'))
+        self._text.tag_configure('open',   foreground='#228b22', font=('Courier', 10, 'bold'))
+        self._text.tag_configure('info',   foreground='#888888')
+        self._text.tag_configure('error',  foreground='#cc0000', font=('Courier', 10, 'bold'))
 
-        # --- Bottom Buttons ---
-        frm_bottom = ttk.Frame(self)
-        frm_bottom.pack(fill="x", padx=10, pady=(0,12))
+        # ── bottom buttons ───────────────────────────────────────────────────────
+        bot = ttk.Frame(self, padding=(10, 6))
+        bot.grid(row=3, column=0, sticky='ew')
 
-        self.btn_clear = ttk.Button(frm_bottom, text="Clear", command=self.clear_results)
-        self.btn_clear.pack(side="left")
+        self._clear_btn = ttk.Button(bot, text='Clear', command=self._clear)
+        self._clear_btn.pack(side='left', padx=(0, 6))
 
-        self.btn_save = ttk.Button(frm_bottom, text="Save Results", command=self.save_results, state="disabled")
-        self.btn_save.pack(side="right")
+        self._save_btn = ttk.Button(bot, text='Save Results',
+                                    command=self._save, state='disabled')
+        self._save_btn.pack(side='left')
 
-    # -----------------------
-    # Control Handlers
-    # -----------------------
-    def start_scan(self):
-        if self.scanner_thread and self.scanner_thread.is_alive():
-            messagebox.showinfo("Scanner", "A scan is already running.")
-            return
+        # disclaimer
+        ttk.Label(
+            bot,
+            text='Scan only hosts / networks you own or have explicit permission to scan.',
+            foreground='#888888',
+            font=('TkDefaultFont', 8),
+        ).pack(side='right')
 
-        target = self.ent_target.get().strip()
+    # ════════════════════════════════════════════════════════════════════════════
+    # Scan control
+    # ════════════════════════════════════════════════════════════════════════════
+    def _start_scan(self):
+        target = self._target_var.get().strip()
         if not target:
-            messagebox.showerror("Input Error", "Please enter a target IP or hostname.")
+            messagebox.showwarning('Input error', 'Please enter a target host.')
             return
-
         try:
-            start_port = int(self.ent_start.get().strip())
-            end_port = int(self.ent_end.get().strip())
-        except ValueError:
-            messagebox.showerror("Input Error", "Ports must be integers.")
+            start_port = int(self._start_var.get())
+            end_port   = int(self._end_var.get())
+            assert 0 <= start_port <= 65535
+            assert 0 <= end_port   <= 65535
+            assert start_port <= end_port
+        except (ValueError, AssertionError):
+            messagebox.showwarning('Input error',
+                                   'Ports must be integers in 0–65535 with Start ≤ End.')
             return
 
-        if not (0 <= start_port <= 65535 and 0 <= end_port <= 65535 and start_port <= end_port):
-            messagebox.showerror("Input Error", "Port range must be within 0–65535 and start ≤ end.")
-            return
+        # reset state
+        self._clear()
+        self._open_ports   = []
+        self._scanned_ports = 0
+        self._total_ports  = end_port - start_port + 1
+        self._progress['value'] = 0
+        self._progress['maximum'] = self._total_ports
 
-        # Internal defaults (not shown in UI)
-        timeout = 0.5
-        max_threads = 500
+        self._stop_event.clear()
+        self._result_queue = queue.Queue()
 
-        self.scanner = PortScanner(target, start_port, end_port, timeout=timeout, max_workers=max_threads)
+        scanner = PortScanner(target, start_port, end_port,
+                              self._result_queue, self._stop_event)
 
-        # Pre-resolve target to catch DNS issues early
-        try:
-            resolved_ip = self.scanner.resolve_target()
-            self.append_text(f"Target: {target} ({resolved_ip})\n")
-            self.append_text(f"Range: {start_port}-{end_port}\n\n")
-        except Exception as e:
-            messagebox.showerror("Resolution Error", f"Failed to resolve target '{target}'.\n{e}")
-            self.scanner = None
-            return
+        self._write(f'Target : {target}\n', 'header')
+        self._write(f'Range  : {start_port}–{end_port}\n', 'header')
+        self._write('─' * 42 + '\n', 'info')
 
-        self.btn_start.configure(state="disabled")
-        self.btn_stop.configure(state="normal")
-        self.btn_save.configure(state="disabled")
-        self.clear_progress()
+        self._start_time = time.time()
+        self._set_scanning(True)
+        self._tick_timer()
 
-        self.start_time = time.time()
-        self.var_status.set("Scanning...")
-        self.update_elapsed()
+        self._scan_thread = threading.Thread(target=scanner.run, daemon=True)
+        self._scan_thread.start()
+        self.after(self.POLL_MS, self._poll)
 
-        self.scanner_thread = threading.Thread(target=self.scanner.run, daemon=True)
-        self.scanner_thread.start()
+    def _stop_scan(self):
+        self._stop_event.set()
+        self._status_var.set('Stopping…')
+        self._stop_btn.configure(state='disabled')
 
-        self.after(self.poll_after_ms, self.poll_results)
-
-    def stop_scan(self):
-        if self.scanner:
-            self.scanner.stop()
-            self.var_status.set("Stopping...")
-
-    def clear_results(self):
-        self.txt_results.delete("1.0", tk.END)
-        self.clear_progress()
-        self.var_status.set("Idle")
-        self.var_elapsed.set("Elapsed: 0.00s")
-        self.btn_save.configure(state="disabled")
-
-    def save_results(self):
-        if not self.scanner or not self.scanner.open_ports:
-            messagebox.showinfo("Save Results", "No open ports to save.")
-            return
-
-        default_name = f"open_ports_{int(time.time())}.txt"
-        file_path = filedialog.asksaveasfilename(
-            title="Save results",
-            defaultextension=".txt",
-            initialfile=default_name,
-            filetypes=[("Text Files", "*.txt"), ("All Files", "*.*")]
-        )
-        if not file_path:
-            return
-
-        try:
-            with open(file_path, "w", encoding="utf-8") as f:
-                f.write("Open Ports:\n")
-                for port, service in sorted(self.scanner.open_ports, key=lambda x: x[0]):
-                    f.write(f"Port {port} ({service}) is open\n")
-            messagebox.showinfo("Saved", f"Results saved to:\n{file_path}")
-        except Exception as e:
-            messagebox.showerror("Save Error", f"Failed to save file.\n{e}")
-
-    # -----------------------
-    # UI Helpers
-    # -----------------------
-    def append_text(self, text):
-        self.txt_results.insert(tk.END, text)
-        self.txt_results.see(tk.END)
-
-    def clear_progress(self):
-        self.progress.configure(value=0, maximum=1)
-
-    def update_elapsed(self):
-        if self.start_time and self.var_status.get() in ("Scanning...", "Stopping..."):
-            elapsed = time.time() - self.start_time
-            self.var_elapsed.set(f"Elapsed: {elapsed:.2f}s")
-            self.after(200, self.update_elapsed)
-
-    def poll_results(self):
-        if not self.scanner:
-            return
-
+    # ════════════════════════════════════════════════════════════════════════════
+    # Queue polling
+    # ════════════════════════════════════════════════════════════════════════════
+    def _poll(self):
         try:
             while True:
-                msg_type, a, b = self.scanner.result_queue.get_nowait()
-                if msg_type == 'open':
-                    port, service = a, b
-                    self.append_text(f"[+] Port {port} ({service}) is open\n")
-                elif msg_type == 'progress':
-                    scanned, total = a, b
-                    self.progress.configure(maximum=max(total, 1), value=scanned)
-                    self.var_status.set(f"Scanning... {scanned}/{total}")
-                elif msg_type == 'done':
-                    total_open = len(self.scanner.open_ports)
-                    self.append_text("\nScan complete.\n")
-                    self.append_text(f"Open ports found: {total_open}\n")
-                    self.var_status.set("Completed")
-                    self.btn_start.configure(state="normal")
-                    self.btn_stop.configure(state="disabled")
-                    self.btn_save.configure(state="normal" if total_open else "disabled")
-                    self.start_time = None
+                kind, port, payload = self._result_queue.get_nowait()
+
+                if kind == 'open':
+                    self._scanned_ports += 1
+                    line = f'[+] Port {port:>5}  ({payload})\n'
+                    self._write(line, 'open')
+                    self._open_ports.append(line.strip())
+                    self._progress['value'] = self._scanned_ports
+                    self._status_var.set(
+                        f'Scanning…  {self._scanned_ports}/{self._total_ports} ports checked'
+                    )
+
+                elif kind == 'done':
+                    self._finish()
+                    return
+
+                elif kind == 'error':
+                    self._write(f'ERROR: {payload}\n', 'error')
+                    self._finish()
+                    return
+
         except queue.Empty:
             pass
 
-        if self.scanner_thread and self.scanner_thread.is_alive():
-            self.after(self.poll_after_ms, self.poll_results)
-        else:
-            if self.var_status.get() in ("Scanning...", "Stopping..."):
-                self.var_status.set("Completed")
-            self.btn_start.configure(state="normal")
-            self.btn_stop.configure(state="disabled")
-            if self.scanner and self.scanner.open_ports:
-                self.btn_save.configure(state="normal")
+        self.after(self.POLL_MS, self._poll)
 
+    # ════════════════════════════════════════════════════════════════════════════
+    # Helpers
+    # ════════════════════════════════════════════════════════════════════════════
+    def _finish(self):
+        self._stop_timer()
+        self._set_scanning(False)
+        n = len(self._open_ports)
+        self._write('─' * 42 + '\n', 'info')
+        self._write(f'Scan complete.  {n} open port{"s" if n != 1 else ""} found.\n', 'header')
+        self._status_var.set(f'Completed — {n} open port{"s" if n != 1 else ""} found')
+        if n:
+            self._save_btn.configure(state='normal')
+
+    def _set_scanning(self, active: bool):
+        state_on  = 'normal'
+        state_off = 'disabled'
+        self._start_btn.configure(state=state_off if active else state_on)
+        self._stop_btn.configure( state=state_on  if active else state_off)
+        self._clear_btn.configure(state=state_off if active else state_on)
+
+    def _write(self, text: str, tag: str = ''):
+        self._text.configure(state='normal')
+        if tag:
+            self._text.insert('end', text, tag)
+        else:
+            self._text.insert('end', text)
+        self._text.see('end')
+        self._text.configure(state='disabled')
+
+    def _clear(self):
+        self._text.configure(state='normal')
+        self._text.delete('1.0', 'end')
+        self._text.configure(state='disabled')
+        self._progress['value'] = 0
+        self._status_var.set('Idle')
+        self._elapsed_var.set('00:00')
+        self._save_btn.configure(state='disabled')
+        self._open_ports = []
+
+    def _save(self):
+        path = filedialog.asksaveasfilename(
+            defaultextension='.txt',
+            filetypes=[('Text file', '*.txt'), ('All files', '*.*')],
+            title='Save scan results',
+        )
+        if not path:
+            return
+        try:
+            with open(path, 'w') as f:
+                f.write('\n'.join(self._open_ports) + '\n')
+            messagebox.showinfo('Saved', f'Results saved to:\n{path}')
+        except OSError as exc:
+            messagebox.showerror('Save failed', str(exc))
+
+    # ── timer ────────────────────────────────────────────────────────────────────
+    def _tick_timer(self):
+        if self._start_time is None:
+            return
+        elapsed = int(time.time() - self._start_time)
+        m, s = divmod(elapsed, 60)
+        self._elapsed_var.set(f'{m:02d}:{s:02d}')
+        self._timer_job = self.after(self.TIMER_MS, self._tick_timer)
+
+    def _stop_timer(self):
+        if self._timer_job:
+            self.after_cancel(self._timer_job)
+            self._timer_job  = None
+        self._start_time = None
+
+
+# ─── Entry point ─────────────────────────────────────────────────────────────────
 def main():
-    # Windows console nicety if launched from terminal
-    if sys.platform.startswith("win"):
+    # Windows: keep the console window from flashing
+    if sys.platform == 'win32':
         try:
             import ctypes
-            kernel32 = ctypes.windll.kernel32
-            kernel32.SetConsoleMode(kernel32.GetStdHandle(-10), 7)
+            ctypes.windll.kernel32.FreeConsole()
         except Exception:
             pass
 
     app = ScannerGUI()
     app.mainloop()
 
-if __name__ == "__main__":
+
+if __name__ == '__main__':
     main()
